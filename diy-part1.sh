@@ -10,6 +10,9 @@ echo "拉取可选插件 (diy-part1.sh)"
 echo "=========================================="
 PKG_DIR="package/custom"
 mkdir -p "$PKG_DIR"
+# 本 CI 仓库根目录（脚本随 checkout 一起下来，workflow 用绝对路径调用）
+# 预编译 / 本地维护的包放在 packages/ 下，由下面 ADD_XXEASYMESH 那段拷进 package/custom。
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 # ---------------------------------------------------------
 # 插件开关
 # ⚠ 关掉某个开关，defconfig 会把 config 里对应的 =y 静默剔除 —— 两处必须一起改。
@@ -41,6 +44,10 @@ ADD_LUCI_APP=true       # qwe-qaq/luci-app 仓库（monorepo）
                         #   ├─ luci-app-igmpproxy    IGMP Proxy 组播代理 Web 界面
                         #   └─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
                         #      ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
+ADD_XXEASYMESH=true    # XxEasyMesh：预编译 aarch64 守护进程 + LuCI 界面
+                        #   源是本仓库 packages/xxeasymesh 与 packages/luci-app-xxeasymesh
+                        #   （不走 git clone：上游只发 tar.gz，没有源码仓）
+                        #   ⚠ 二进制 7.4 MiB，rootfs 会实打实变大，机型上装不下就关掉
 # 以下开关可被环境变量覆盖（: ${VAR:=默认}）；选「不拉仓库」时 workflow 注入 ADD_FTTR=false
 : "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★H3C / AN4475 两平台共用
 : "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）★仅 HM2004-DU
@@ -94,6 +101,34 @@ if [ "$ADD_LUCI_APP" = "true" ]; then
     echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
   done
   rm -rf "$LUCI_APP_TMP"
+fi
+
+# =========================================================
+# XxEasyMesh —— 预编译 aarch64 包（守护进程 + LuCI 界面）
+#
+# 上游只发 xxeasymesh-<ver>-aarch64.tar.gz，没有源码仓，所以这里不 clone：
+# 解包后的内容随本仓库走（packages/xxeasymesh、packages/luci-app-xxeasymesh），
+# 整目录拷进 package/custom。目录名即包名（luci.mk 用 $(notdir $(CURDIR))），不能改名。
+# 对应 configs/*.config 里的 CONFIG_PACKAGE_xxeasymesh / luci-app-xxeasymesh =y。
+# =========================================================
+if [ "$ADD_XXEASYMESH" = "true" ]; then
+  for p in xxeasymesh luci-app-xxeasymesh; do
+    SRC="$REPO_DIR/packages/$p"
+    if [ ! -f "$SRC/Makefile" ]; then
+      echo "::error::$SRC/Makefile 不存在（仓库里没带 packages/$p？）"
+      exit 1
+    fi
+    rm -rf "$PKG_DIR/$p"
+    cp -a "$SRC" "$PKG_DIR/$p"
+    echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
+  done
+
+  # 预编译二进制是本包唯一的实体产物，缺了就是空壳包 —— 早点报错，别等镜像组装
+  if [ ! -f "$PKG_DIR/xxeasymesh/src/xxeasymeshd" ]; then
+    echo "::error::packages/xxeasymesh/src/xxeasymeshd 缺失，XxEasyMesh 装不进固件"
+    exit 1
+  fi
+  echo "   xxeasymeshd: $(du -h "$PKG_DIR/xxeasymesh/src/xxeasymeshd" | cut -f1)"
 fi
 
 # =========================================================
@@ -616,4 +651,39 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
 else
   echo "未启用任何第三方插件"
 fi
+
+# =========================================================
+# 内核 config 补洞：Kconfig 里有、target 的 config-6.x 里没有的符号
+#
+# 症状（run 438，2026-12-07）：内核编到一半被交互式提问打断
+#   * Restart config...
+#         Airoha WED support (NET_AIROHA_SOC_WED) [N/y/?] (NEW)
+#   Error in reading or end of file.
+# 随后 subdir.mk 只打一行 `ERROR: target/linux failed to build.`，world 中断。
+# 因为 world 的顺序是 target/compile → package/compile → package/install
+# → target/install，内核这步一挂，包阶段根本没开始，rootfs 也就不存在，
+# 后面 initramfs / mksquashfs 报 "Cannot open root-airoha" 全是下游症状。
+# 同一棵树重跑有时又能过（conf 读到 EOF 后退化成默认值继续编），但 .config
+# 一变就触发内核全量重编（20 分钟起步），纯属随机税。
+#
+# ⚠ 只能写进 target 的 config-6.x：CONFIG_KERNEL_xxx 不是 Kconfig 符号，
+#   写进 .config 会被 make defconfig 丢掉。
+# ⚠ 本文件是 an7581/an7583/en7523 三个子目标一起扫，漏哪个都会犯同样的病。
+# =========================================================
+KERNEL_CONFIG_FIX="
+# CONFIG_NET_AIROHA_SOC_WED is not set
+"
+for kconf in target/linux/airoha/*/config-6.*; do
+  [ -f "$kconf" ] || continue
+  while IFS= read -r kline; do
+    [ -n "$kline" ] || continue
+    ksym=$(printf '%s' "$kline" | sed -E 's/^#?[[:space:]]*CONFIG_([A-Za-z0-9_]+).*/\1/')
+    if grep -qE "^(# )?CONFIG_${ksym}([= ]|$)" "$kconf"; then
+      continue
+    fi
+    printf '%s\n' "$kline" >> "$kconf"
+    echo "✅ $kconf 补 $ksym（Kconfig 里是 NEW，不补就会在 CI 里被 conf 追问）"
+  done <<< "$KERNEL_CONFIG_FIX"
+done
+
 echo "🎉 diy-part1.sh 执行完毕"
