@@ -223,4 +223,7 @@ fi
 # 而加密只是可选增强。
 [ -f scripts/diy-part2-crypto.sh ] && . ./scripts/diy-part2-crypto.sh || true
 
+# 修改默认 IP (192.168.3.1)
+sed -i 's/192.168.6.1/192.168.3.1/g' package/base-files/files/bin/config_generate
+
 echo "🎉 diy-part2.sh 执行完毕 (author=$FW_AUTHOR)"
