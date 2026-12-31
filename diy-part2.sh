@@ -226,4 +226,31 @@ fi
 # 修改默认 IP (192.168.3.1)
 sed -i 's/192.168.6.1/192.168.3.1/g' package/base-files/files/bin/config_generate
 
+
+# ---------------------------------------------------------------
+# 2.5c) luci-app-accesscontrol（上网时段管控，afala2020 版）
+#       单包仓库且 immortalwrt/luci 未收录，clone 拷入 package/（与 NPU 包同模式）。
+#       原版 Makefile 用相对路径 include ../../luci.mk（仅 feed 子目录层级有效），
+#       拷入 package/ 顶层后解析失败导致包被构建系统静默跳过，须改为 $(TOPDIR) 绝对路径。
+#       wechatpush（微信推送）已由 immortalwrt/luci feed 直接收录，无需拷入。
+# ---------------------------------------------------------------
+group "引入 luci-app-accesscontrol (afala2020)"
+AC_DIR="$SRC/package/luci-app-accesscontrol"
+if [ ! -f "$AC_DIR/Makefile" ]; then
+  rm -rf /tmp/accesscontrol-src
+  git clone --depth 1 https://github.com/afala2020/luci-app-accesscontrol.git /tmp/accesscontrol-src
+  mkdir -p "$AC_DIR"
+  cp -a /tmp/accesscontrol-src/. "$AC_DIR/"
+  rm -rf /tmp/accesscontrol-src
+fi
+sed -i 's|include ../../luci.mk|include $(TOPDIR)/feeds/luci/luci.mk|' "$AC_DIR/Makefile"
+# po 目录名对齐官方规范：旧式 zh-cn → zh_Hans（官方语言代码，i18n 包名仍为 -zh-cn，
+# 且受已有的 CONFIG_LUCI_LANG_zh_Hans=y 语言开关控制；否则开关名非法导致包不被选中）
+mv "$AC_DIR/po/zh-cn" "$AC_DIR/po/zh_Hans" 2>/dev/null || true
+test -d "$AC_DIR/po/zh_Hans" || { echo "::error::accesscontrol po 目录改名失败"; exit 1; }
+grep -q 'feeds/luci/luci.mk' "$AC_DIR/Makefile" || { echo "::error::accesscontrol Makefile include 修复失败"; exit 1; }
+grep -q 'LUCI_TITLE' "$AC_DIR/Makefile" || { echo "::error::luci-app-accesscontrol 源码不完整"; exit 1; }
+echo "luci-app-accesscontrol 就绪"
+endg
+
 echo "🎉 diy-part2.sh 执行完毕 (author=$FW_AUTHOR)"
